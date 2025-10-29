@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Arena Clash Bouncer</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <main>
+      <section class="hud">
+        <h1>Arena Clash Bouncer</h1>
+        <div id="status">
+          <span id="status-text">Initializing…</span>
+        </div>
+        <div class="controls">
+          <button id="reset-btn" type="button">Reset Game</button>
+          <button id="pause-btn" type="button">Pause</button>
+        </div>
+      </section>
+      <canvas id="arena" width="960" height="600"></canvas>
+    </main>
+    <script src="src/game.js" type="module"></script>
+  </body>
+</html>
