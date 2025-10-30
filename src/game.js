@@ -16,6 +16,10 @@ const TEAM_CONFIG = [
   { id: "blue", label: "Azure Core", color: "#38bdf8" },
 ];
 
+const MATCH_SETTINGS = {
+  unitsPerTeam: 1,
+};
+
 const UNIT_SETTINGS = {
   baseSpeed: 160,
   radius: 16,
@@ -25,10 +29,31 @@ const UNIT_SETTINGS = {
 };
 
 const TERRITORY_SETTINGS = {
-  columns: 4,
-  rows: 3,
+  columns: 32,
+  rows: 24,
   captureTime: 2.5,
   contestDecay: 1.4,
+};
+
+const SPEED_SETTINGS = {
+  accelRate: 0.08,
+  maxMultiplier: 2.4,
+  minSpeedFactor: 0.8,
+  tangentRetention: 0.92,
+};
+
+const speedController = {
+  multiplier: 1,
+  minSpeed() {
+    return (
+      UNIT_SETTINGS.baseSpeed *
+      this.multiplier *
+      SPEED_SETTINGS.minSpeedFactor
+    );
+  },
+  targetSpeed() {
+    return UNIT_SETTINGS.baseSpeed * this.multiplier;
+  },
 };
 
 const CORE_SETTINGS = {
@@ -72,36 +97,47 @@ class Unit {
     this.hp = this.maxHp;
     this.alive = true;
     this.lastHitAt = 0;
+    this.prevPos = { x: position.x, y: position.y };
   }
 
   update(dt) {
     if (!this.alive) return;
+    this.prevPos.x = this.pos.x;
+    this.prevPos.y = this.pos.y;
     this.pos.x += this.vel.x * dt;
     this.pos.y += this.vel.y * dt;
 
     this.vel.x *= UNIT_SETTINGS.friction;
     this.vel.y *= UNIT_SETTINGS.friction;
+    this.ensureMinSpeed();
 
     let bounced = false;
     if (this.pos.x - this.radius < 0) {
       this.pos.x = this.radius;
-      this.vel.x *= -ARENA.wallRestitution;
+      this.vel.x = Math.abs(this.vel.x) * ARENA.wallRestitution;
+      this.vel.y *= SPEED_SETTINGS.tangentRetention;
       bounced = true;
     } else if (this.pos.x + this.radius > ARENA.width) {
       this.pos.x = ARENA.width - this.radius;
-      this.vel.x *= -ARENA.wallRestitution;
+      this.vel.x = -Math.abs(this.vel.x) * ARENA.wallRestitution;
+      this.vel.y *= SPEED_SETTINGS.tangentRetention;
       bounced = true;
     }
     if (this.pos.y - this.radius < 0) {
       this.pos.y = this.radius;
-      this.vel.y *= -ARENA.wallRestitution;
+      this.vel.y = Math.abs(this.vel.y) * ARENA.wallRestitution;
+      this.vel.x *= SPEED_SETTINGS.tangentRetention;
       bounced = true;
     } else if (this.pos.y + this.radius > ARENA.height) {
       this.pos.y = ARENA.height - this.radius;
-      this.vel.y *= -ARENA.wallRestitution;
+      this.vel.y = -Math.abs(this.vel.y) * ARENA.wallRestitution;
+      this.vel.x *= SPEED_SETTINGS.tangentRetention;
       bounced = true;
     }
-    if (bounced) this.lastHitAt = performance.now();
+    if (bounced) {
+      this.ensureMinSpeed();
+      this.lastHitAt = performance.now();
+    }
   }
 
   applyDamage(amount) {
@@ -136,6 +172,21 @@ class Unit {
     ctx.fillRect(barX, barY, barWidth, barHeight);
     ctx.fillStyle = "#22c55e";
     ctx.fillRect(barX, barY, barWidth * hpRatio, barHeight);
+  }
+
+  ensureMinSpeed() {
+    const minSpeed = speedController.minSpeed();
+    const speed = Math.hypot(this.vel.x, this.vel.y);
+    if (speed >= minSpeed) return;
+    if (speed < 1e-4) {
+      const dir = rng.randVec(minSpeed);
+      this.vel.x = dir.x;
+      this.vel.y = dir.y;
+      return;
+    }
+    const scale = minSpeed / speed;
+    this.vel.x *= scale;
+    this.vel.y *= scale;
   }
 }
 
@@ -274,12 +325,13 @@ class Game {
     this.statusMode = "running";
     this.matchWinner = null;
     this.lastHudSnapshot = "";
+    this.elapsedTime = 0;
   }
 
   init() {
     this.teams.forEach((team, idx) => {
       team.units = [];
-      team.spawnUnits(10);
+      team.spawnUnits(MATCH_SETTINGS.unitsPerTeam);
       // Nudging spawn positions toward faction halves helps early territory fights.
       team.units.forEach((unit) => {
         const facing = idx === 0 ? 0.3 : 0.7;
@@ -299,6 +351,8 @@ class Game {
     this.statusMode = "running";
     this.matchWinner = null;
     this.lastHudSnapshot = "";
+    this.elapsedTime = 0;
+    speedController.multiplier = 1;
     this.updateHud();
     pauseBtn.textContent = "Pause";
   }
@@ -372,8 +426,11 @@ class Game {
   }
 
   update(dt) {
+    this.elapsedTime += dt;
+    this.refreshSpeedMultiplier();
     this.units.forEach((unit) => unit.update(dt));
     this.resolveUnitCollisions();
+    this.resolveTerritoryBarriers();
     this.updateTerritories(dt);
     this.updateCore(dt);
     this.updateExplosions(dt);
@@ -422,6 +479,100 @@ class Game {
         }
       }
     }
+  }
+
+  resolveTerritoryBarriers() {
+    for (const unit of this.units) {
+      if (!unit.alive) continue;
+      let attempts = 0;
+      let cell = this.cellAtPosition(unit.pos);
+      while (
+        cell &&
+        cell.ownerId &&
+        cell.ownerId !== unit.team.id &&
+        attempts < 4
+      ) {
+        this.handleTerritoryBarrierImpact(unit, cell);
+        attempts += 1;
+        cell = this.cellAtPosition(unit.pos);
+      }
+    }
+  }
+
+  handleTerritoryBarrierImpact(unit, cell) {
+    const bounds = cell.bounds;
+    const epsilon = 0.1;
+    const restitution = ARENA.wallRestitution;
+    const left = bounds.x;
+    const right = bounds.x + bounds.width;
+    const top = bounds.y;
+    const bottom = bounds.y + bounds.height;
+    const distLeft = unit.pos.x - left;
+    const distRight = right - unit.pos.x;
+    const distTop = unit.pos.y - top;
+    const distBottom = bottom - unit.pos.y;
+    const minDist = Math.min(distLeft, distRight, distTop, distBottom);
+
+    let normalX = 0;
+    let normalY = 0;
+
+    if (minDist === distLeft) {
+      unit.pos.x = Math.max(unit.radius, left - unit.radius - epsilon);
+      normalX = -1;
+    } else if (minDist === distRight) {
+      unit.pos.x = Math.min(
+        ARENA.width - unit.radius,
+        right + unit.radius + epsilon
+      );
+      normalX = 1;
+    } else if (minDist === distTop) {
+      unit.pos.y = Math.max(unit.radius, top - unit.radius - epsilon);
+      normalY = -1;
+    } else {
+      unit.pos.y = Math.min(
+        ARENA.height - unit.radius,
+        bottom + unit.radius + epsilon
+      );
+      normalY = 1;
+    }
+
+    const incoming = unit.vel.x * normalX + unit.vel.y * normalY;
+    const tangentX = unit.vel.x - incoming * normalX;
+    const tangentY = unit.vel.y - incoming * normalY;
+    const tangentRetention = SPEED_SETTINGS.tangentRetention;
+
+    if (incoming < 0) {
+      const bounceSpeed = -incoming * restitution;
+      unit.vel.x = bounceSpeed * normalX + tangentX * tangentRetention;
+      unit.vel.y = bounceSpeed * normalY + tangentY * tangentRetention;
+    } else {
+      unit.vel.x = incoming * normalX + tangentX * tangentRetention;
+      unit.vel.y = incoming * normalY + tangentY * tangentRetention;
+    }
+
+    unit.ensureMinSpeed();
+    this.captureCellByImpact(cell, unit.team);
+    unit.lastHitAt = performance.now();
+    unit.prevPos.x = unit.pos.x;
+    unit.prevPos.y = unit.pos.y;
+  }
+
+  captureCellByImpact(cell, team) {
+    if (cell.ownerId === team.id) return;
+    cell.ownerId = team.id;
+    cell.contestedBy = null;
+    cell.captureProgress = 0;
+  }
+
+  refreshSpeedMultiplier() {
+    const { accelRate, maxMultiplier } = SPEED_SETTINGS;
+    if (accelRate <= 0) {
+      speedController.multiplier = maxMultiplier;
+      return;
+    }
+    const factor = 1 - Math.exp(-accelRate * this.elapsedTime);
+    const boosted = 1 + (maxMultiplier - 1) * factor;
+    speedController.multiplier = Math.min(maxMultiplier, boosted);
   }
 
   updateTerritories(dt) {
@@ -664,6 +815,26 @@ class Game {
 
   teamById(id) {
     return this.teams.find((team) => team.id === id);
+  }
+
+  cellAtPosition(pos) {
+    if (!pos) return null;
+    const colWidth = ARENA.width / TERRITORY_SETTINGS.columns;
+    const rowHeight = ARENA.height / TERRITORY_SETTINGS.rows;
+    let col = Math.floor(pos.x / colWidth);
+    let row = Math.floor(pos.y / rowHeight);
+    if (pos.x < 0) col = -1;
+    if (pos.y < 0) row = -1;
+    if (
+      col < 0 ||
+      col >= TERRITORY_SETTINGS.columns ||
+      row < 0 ||
+      row >= TERRITORY_SETTINGS.rows
+    ) {
+      return null;
+    }
+    const index = row * TERRITORY_SETTINGS.columns + col;
+    return this.cells[index] || null;
   }
 
   pushMessage(message) {
